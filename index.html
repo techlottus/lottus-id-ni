@@ -322,7 +322,11 @@ async function request(action, more = {}) {
     );
   }
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || 'No se pudo comunicar con Supabase.');
+  if (!r.ok) {
+    const error = new Error(data.error || 'No se pudo comunicar con Supabase.');
+    error.code = data.code;
+    throw error;
+  }
   return data;
 }
 function draw() {
@@ -1582,7 +1586,6 @@ async function uploadOriginal() {
 let flujoFoto = 'captura';
 let fotoHikAprobada = null;
 
-const esperarHik = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function mostrarValidacionHik() {
   let panel = document.getElementById('hikValidation');
@@ -1622,79 +1625,33 @@ function mostrarHallazgosHik(detalles) {
   panel.append(otraFoto);
 }
 
-async function validarFotoHik(blob, consentimiento, marca, matricula) {
-  const solicitarSesion = async () => {
-    const sesion = await request('photo_session', consentimiento);
-    if (sesion.marca !== marca || sesion.matricula !== matricula || !sesion.jwt) {
-      throw new Error('La sesión de validación no corresponde a esta invitación.');
-    }
-    const base = new URL(sesion.api_base_url);
-    if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
-      throw new Error('La dirección de validación no es válida.');
-    }
-    return { jwt: sesion.jwt, base: base.origin + base.pathname.replace(/\/+$/, '') };
-  };
-
-  let { jwt, base } = await solicitarSesion();
-  const requestId = crypto.randomUUID();
-  const form = new FormData();
-  form.append('photo', blob, matricula + '.jpg');
-  let renovo = false;
-  let reintento = false;
-
-  while (true) {
-    const response = await fetch(base + '/v1/photos?brand=' + encodeURIComponent(marca), {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + jwt, 'X-Request-Id': requestId },
-      body: form,
-      signal: AbortSignal.timeout(35_000),
-    });
-    if (response.status === 401 && !renovo) {
-      renovo = true;
-      const nuevaSesion = await solicitarSesion();
-      if (nuevaSesion.base !== base) {
-        throw new Error('Cambió el ambiente de validación. Vuelve a iniciar el envío.');
-      }
-      jwt = nuevaSesion.jwt;
-      continue;
-    }
-    const retryAfter = response.headers.get('Retry-After');
-    const segundos = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : null;
-    if ((response.status === 503 || response.status === 504) && !reintento) {
-      reintento = true;
-      showStatus('Volviendo a intentar la validación…', false);
-      await esperarHik((segundos ?? 5) * 1000);
-      continue;
-    }
-    if (response.status === 429) {
-      const espera = segundos ?? 60;
-      showStatus('Demasiados intentos. Espera ' + espera + ' segundos.');
-      await esperarHik(espera * 1000);
-      throw new Error('Ya puedes volver a intentar la validación.');
-    }
-    const data = await response.json().catch(() => ({}));
-    if (response.status === 422 && data.error?.code === 'PHOTO_REJECTED') {
-      mostrarHallazgosHik(Array.isArray(data.error.details) ? data.error.details : []);
-      showStatus(data.error.message || 'La foto no cumple los requisitos de HikCentral.');
-      return null;
-    }
-    if (response.status !== 201 || data.status !== 'APPROVED' || !data.photo?.url) {
-      throw new Error('No pudimos validar tu fotografía. Inténtalo de nuevo.');
-    }
-    const foto = new URL(data.photo.url);
-    const api = new URL(base);
-    if (foto.origin !== api.origin || foto.username || foto.password ||
-        !foto.pathname.startsWith(api.pathname.replace(/\/+$/, '') + '/v1/photos/')) {
-      throw new Error('No se pudo mostrar la fotografía ajustada.');
-    }
-    return foto.href;
+async function validarFotoHik(blob, consentimiento) {
+  const base64 = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1]);
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+  const data = await request('validate_photo', {
+    ...consentimiento,
+    request_id: crypto.randomUUID(),
+    mime: 'image/jpeg',
+    image_base64: base64,
+  });
+  if (data.rechazada) {
+    mostrarHallazgosHik(Array.isArray(data.details) ? data.details : []);
+    showStatus(data.mensaje || 'La foto no cumple los requisitos de HikCentral.');
+    return null;
   }
+  if (!data.foto_ajustada_url || !data.comprobante) {
+    throw new Error('No se pudo confirmar la aprobación de tu foto.');
+  }
+  return { ajustada: data.foto_ajustada_url, comprobante: data.comprobante, base64 };
 }
 
 async function upload() {
   if (flujoFoto !== 'hikcentral') return uploadOriginal();
   const marca = String(student?.marca ?? '').trim().toUpperCase();
-  const matricula = String(student?.matricula ?? '').trim().toUpperCase();
 
   const notice = privacyForStudent();
   if (!notice || !imageBlob || !qualityPassed || !avisoAbierto ||
@@ -1717,8 +1674,8 @@ async function upload() {
   busy(true);
   showStatus('Validando tu foto… puede tardar unos segundos.', false);
   try {
-    const ajustada = await validarFotoHik(original, consentimiento, marca, matricula);
-    if (!ajustada) return;
+    const aprobacion = await validarFotoHik(original, consentimiento);
+    if (!aprobacion) return;
     const panel = mostrarValidacionHik();
     const etiqueta = document.createElement('p');
     etiqueta.textContent = 'Foto válida';
@@ -1726,10 +1683,10 @@ async function upload() {
     imagen.alt = 'Tu fotografía ajustada';
     imagen.style.cssText = 'display:block;max-width:100%;max-height:360px;margin:12px 0';
     imagen.referrerPolicy = 'no-referrer';
-    imagen.src = ajustada;
+    imagen.src = aprobacion.ajustada;
     panel.append(etiqueta, imagen);
     document.getElementById('send').before(panel);
-    fotoHikAprobada = { original, consentimiento, ajustada };
+    fotoHikAprobada = { original, consentimiento, ...aprobacion };
     showStatus('Foto válida. Selecciona Enviar fotografía para guardarla.', false);
   } catch (error) {
     showStatus(error.message || 'No se pudo completar la validación.');
@@ -1739,19 +1696,13 @@ async function upload() {
   }
 }
 
-async function guardarFotoHik({ original, consentimiento, ajustada }) {
+async function guardarFotoHik({ consentimiento, comprobante, base64 }) {
   busy(true);
   showStatus('Guardando tu fotografía…', false);
   try {
-    const base64 = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(',')[1]);
-      reader.onerror = reject;
-      reader.readAsDataURL(original);
-    });
     await request('save_backup', {
       ...consentimiento,
-      foto_ajustada_url: ajustada,
+      comprobante,
       mime: 'image/jpeg',
       image_base64: base64,
     });
@@ -1759,6 +1710,10 @@ async function guardarFotoHik({ original, consentimiento, ajustada }) {
     stage = 3;
     draw();
   } catch (error) {
+    if (error.code === 'REVALIDAR_FOTO') {
+      fotoHikAprobada = null;
+      document.getElementById('hikValidation')?.remove();
+    }
     showStatus(error.message || 'No pudimos guardar tu fotografía. Intenta enviarla de nuevo.');
   } finally {
     busy(false);
